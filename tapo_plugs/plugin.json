@@ -1,0 +1,9 @@
+{
+  "id": "tapo_plugs",
+  "name": "Tapo Plugs",
+  "version": "1.0.0",
+  "description": "Monitors Tapo smart plugs via Tapo Plug Monitoring and compares against GivEnergy Home Load.",
+  "slot": "dashboard_card",
+  "entry_js": "widget.js",
+  "enabled": true
+}
