@@ -237,6 +237,62 @@ async def get_daily_energy(_start_date: str | None = None, _end_date: str | None
     return out
 
 
+async def get_daily_costs(
+    ctx: Any = None,
+    _start_date: str | None = None,
+    _end_date: str | None = None,
+) -> dict[str, Any]:
+    """Expose daily Tapo plug costs to GivEnergy's Total Costs tab (subset of electricity)."""
+    cfg = _load_cfg(_PLUGIN_DIR / "config.json")
+    base_url = cfg["tapo_url"].rstrip("/")
+    try:
+        d_res = await asyncio.to_thread(_cached_http_json, f"{base_url}/api/history/daily?limit=30", 30.0, 4.0)
+        daily_30 = d_res.get("days", []) if isinstance(d_res, dict) else []
+    except Exception:
+        daily_30 = []
+
+    fallback_rate_p = 0.0
+    is_tou = False
+    if ctx is not None and getattr(ctx, "tariff_config", None) is not None:
+        try:
+            from givenergy_web.tariffs import get_current_rates
+
+            rates = await asyncio.to_thread(get_current_rates, ctx.tariff_config, ctx.tariff_cache)
+            fallback_rate_p = float(rates.get("import_rate_p") or 0.0)
+            is_tou = getattr(ctx.tariff_config.import_tariff, "mode", "flat") != "flat"
+        except Exception:
+            pass
+
+    range_for_tou: list[dict[str, Any]] = []
+    if is_tou and daily_30:
+        try:
+            r_res = await asyncio.to_thread(_cached_http_json, f"{base_url}/api/history/range?days=30", 60.0, 4.0)
+            if isinstance(r_res, dict):
+                range_for_tou = r_res.get("series", [])
+        except Exception:
+            pass
+
+    enriched = await asyncio.to_thread(_enrich_cost_ledger_days, daily_30, range_for_tou, ctx, fallback_rate_p)
+    out_days = []
+    for d in enriched:
+        per_dev = d.get("per_device") or {}
+        day_cost = sum(float(v.get("cost_gbp") or 0.0) for v in per_dev.values() if isinstance(v, dict))
+        day_kwh = float(d.get("total_energy_wh") or 0.0) / 1000.0
+        out_days.append(
+            {
+                "date_str": d["date_str"],
+                "cost_gbp": round(day_cost, 4),
+                "kwh": round(day_kwh, 3),
+            }
+        )
+
+    return {
+        "label": "Tapo Plugs",
+        "additive_to_total": False,
+        "days": out_days,
+    }
+
+
 def register(router: APIRouter, plugin_dir: Path) -> None:
     global _PLUGIN_DIR
     _PLUGIN_DIR = plugin_dir

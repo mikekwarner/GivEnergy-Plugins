@@ -1,0 +1,11 @@
+{
+  "id": "glowmarkt_gas",
+  "name": "Gas Monitor (Glowmarkt)",
+  "version": "1.0.0",
+  "description": "Monitors 30-minute smart meter gas consumption and costs via the Hildebrand Glowmarkt (Bright) REST API.",
+  "slot": "tab",
+  "tab_label": "🔥 Gas",
+  "entry_js": "widget.js",
+  "backend": "backend.py",
+  "enabled": true
+}

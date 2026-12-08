@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__version__ = "1.1.0"
+
 import argparse
 import asyncio
 import getpass
@@ -88,6 +90,113 @@ class TapoCheckResult:
     authenticated: bool = False
     discovered_devices: list[dict[str, Any]] = field(default_factory=list)
     message: str = ""
+
+
+@dataclass
+class GlowmarktCheckResult:
+    ok: bool
+    authenticated: bool = False
+    resource_id: str = ""
+    cost_resource_id: str = ""
+    unit_rate_p: float | None = None
+    standing_charge_p: float | None = None
+    message: str = ""
+
+
+GLOWMARKT_API_BASE = "https://api.glowmarkt.com/api/v0-1"
+GLOWMARKT_APP_ID = "b0f1b774-a586-4f72-9edd-27ead8aa7a8d"
+
+
+def _glowmarkt_json(
+    path: str,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    token: str = "",
+    timeout: float = 12.0,
+) -> Any:
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "applicationId": GLOWMARKT_APP_ID,
+    }
+    if token:
+        headers["token"] = token
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(f"{GLOWMARKT_API_BASE}{path}", data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def verify_glowmarkt_credentials(username: str, password: str) -> GlowmarktCheckResult:
+    """Verify Bright (Glowmarkt) credentials, discover gas resource ID, and read tariff if present."""
+    user = username.strip()
+    if not user or not password:
+        return GlowmarktCheckResult(ok=False, message="Enter both your Bright email/username and password.")
+    try:
+        auth = _glowmarkt_json("/auth", method="POST", body={"username": user, "password": password})
+        if not isinstance(auth, dict) or not auth.get("valid") or not auth.get("token"):
+            return GlowmarktCheckResult(ok=False, message="Glowmarkt authentication failed (invalid credentials).")
+        token = str(auth["token"])
+        ves = _glowmarkt_json("/virtualentity", token=token)
+        gas_id = ""
+        cost_id = ""
+        for ve in ves if isinstance(ves, list) else []:
+            ve_id = ve.get("veId") if isinstance(ve, dict) else None
+            if not ve_id:
+                continue
+            res_raw = _glowmarkt_json(f"/virtualentity/{ve_id}/resources", token=token)
+            res_list = res_raw if isinstance(res_raw, list) else (res_raw.get("resources", []) if isinstance(res_raw, dict) else [])
+            for r in res_list:
+                if not isinstance(r, dict):
+                    continue
+                cls = str(r.get("classifier") or "").lower()
+                rid = str(r.get("resourceId") or "")
+                if cls == "gas.consumption" and rid and not gas_id:
+                    gas_id = rid
+                elif cls in ("gas.consumption.cost", "gas.cost") and rid and not cost_id:
+                    cost_id = rid
+            if gas_id:
+                break
+
+        if not gas_id:
+            return GlowmarktCheckResult(
+                ok=False,
+                authenticated=True,
+                message="Authenticated, but no gas.consumption meter resource was found on this Bright account.",
+            )
+
+        unit_rate_p: float | None = None
+        standing_p: float | None = None
+        try:
+            t_res = _glowmarkt_json(f"/resource/{cost_id or gas_id}/tariff", token=token)
+            t_data = t_res.get("data", []) if isinstance(t_res, dict) else []
+            for entry in t_data if isinstance(t_data, list) else [t_res]:
+                if not isinstance(entry, dict):
+                    continue
+                cur = entry.get("currentRates") or entry
+                if isinstance(cur, dict):
+                    if isinstance(cur.get("rate"), (int, float)):
+                        unit_rate_p = float(cur["rate"])
+                    if isinstance(cur.get("standingCharge"), (int, float)):
+                        standing_p = float(cur["standingCharge"])
+        except Exception:
+            pass
+
+        return GlowmarktCheckResult(
+            ok=True,
+            authenticated=True,
+            resource_id=gas_id,
+            cost_resource_id=cost_id,
+            unit_rate_p=unit_rate_p,
+            standing_charge_p=standing_p,
+            message=f"Connected! Discovered gas meter ({gas_id[:8]}…).",
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return GlowmarktCheckResult(ok=False, message="Bright login failed: invalid email or password.")
+        return GlowmarktCheckResult(ok=False, message=f"Glowmarkt API error (HTTP {exc.code}): {exc.reason}")
+    except Exception as exc:
+        return GlowmarktCheckResult(ok=False, message=f"Glowmarkt verification failed: {exc}")
 
 
 def _detect_local_broadcast() -> str:
@@ -559,6 +668,72 @@ def check_givenergy_windows() -> PreflightResult:
     )
 
 
+def _normalize_gas_config(gas_config: dict[str, Any]) -> dict[str, Any]:
+    rate_p = max(0.0, float(gas_config.get("unit_rate_p", 6.24)))
+    sc_p = max(0.0, float(gas_config.get("standing_charge_p", 31.65)))
+    return {
+        "username": str(gas_config.get("username") or "").strip(),
+        "password": str(gas_config.get("password") or ""),
+        "unit_rate_p": rate_p,
+        "standing_charge_p": sc_p,
+        "sync_interval_min": max(15, min(1440, int(gas_config.get("sync_interval_min", 60)))),
+        "resource_id": str(gas_config.get("resource_id") or "").strip(),
+        "cost_resource_id": str(gas_config.get("cost_resource_id") or "").strip(),
+        "tariff_history": [
+            {
+                "id": "initial",
+                "name": "Initial Gas Tariff",
+                "effective_from": "2025-01-01",
+                "unit_rate_p": rate_p,
+                "standing_charge_p": sc_p,
+            }
+        ],
+    }
+
+
+def _merge_existing_gas_config(existing_raw: str | None, gas_config: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Merge installer gas_config into an existing config.json without overwriting existing tariffs.
+
+    Returns (merged_dict, preserved_existing_tariff).
+    """
+    fresh = _normalize_gas_config(gas_config)
+    if not existing_raw:
+        return fresh, False
+    try:
+        existing = json.loads(existing_raw)
+        if not isinstance(existing, dict):
+            return fresh, False
+    except Exception:
+        return fresh, False
+
+    merged = dict(existing)
+    if fresh["username"]:
+        if merged.get("username") and str(merged["username"]).strip() != fresh["username"]:
+            merged["resource_id"] = fresh["resource_id"]
+            merged["cost_resource_id"] = fresh["cost_resource_id"]
+        merged["username"] = fresh["username"]
+    if fresh["password"]:
+        merged["password"] = fresh["password"]
+    if not merged.get("resource_id") and fresh["resource_id"]:
+        merged["resource_id"] = fresh["resource_id"]
+    if not merged.get("cost_resource_id") and fresh["cost_resource_id"]:
+        merged["cost_resource_id"] = fresh["cost_resource_id"]
+    if "sync_interval_min" not in merged:
+        merged["sync_interval_min"] = fresh["sync_interval_min"]
+
+    has_existing_tariff = (
+        isinstance(merged.get("unit_rate_p"), (int, float))
+        or (isinstance(merged.get("tariff_history"), list) and len(merged["tariff_history"]) > 0)
+    )
+    if has_existing_tariff:
+        return merged, True
+
+    merged["unit_rate_p"] = fresh["unit_rate_p"]
+    merged["standing_charge_p"] = fresh["standing_charge_p"]
+    merged["tariff_history"] = fresh["tariff_history"]
+    return merged, False
+
+
 def deploy_to_pi(
     host: str,
     user: str,
@@ -576,6 +751,7 @@ def deploy_to_pi(
     tapo_port: int | None = None,
     remote_givenergy_root: str = DEFAULT_PI_GIVENERGY_ROOT,
     remote_tapo_root: str = DEFAULT_PI_TAPO_ROOT,
+    gas_config: dict[str, Any] | None = None,
     log_cb: LogFn | None = None,
 ) -> int:
     """Verify GivEnergy on Pi, optionally install Tapo Plug Monitoring sidecar, install plugins, and verify."""
@@ -745,6 +921,22 @@ def deploy_to_pi(
                     with sftp.file(posixpath.join(remote_pdir, "config.json"), "w") as f:
                         f.write(cfg_payload)
                     log(f"  [Configured] tapo_plugs/config.json -> {effective_tapo_url.strip().rstrip('/')}")
+                elif pid == "glowmarkt_gas" and gas_config:
+                    remote_cfg_path = posixpath.join(remote_pdir, "config.json")
+                    existing_raw: str | None = None
+                    try:
+                        with sftp.file(remote_cfg_path, "r") as rf:
+                            existing_raw = rf.read().decode("utf-8")
+                    except Exception:
+                        existing_raw = None
+                    merged_gas, preserved = _merge_existing_gas_config(existing_raw, gas_config)
+                    with sftp.file(remote_cfg_path, "w") as f:
+                        f.write(json.dumps(merged_gas, indent=2))
+                    tariff_note = "preserved existing tariff" if preserved else f"rate={merged_gas.get('unit_rate_p')}p/kWh"
+                    log(
+                        f"  [Configured] glowmarkt_gas/config.json "
+                        f"(user={merged_gas.get('username') or 'unset'}, {tariff_note})"
+                    )
         finally:
             sftp.close()
 
@@ -787,6 +979,18 @@ def deploy_to_pi(
                 else:
                     log(f"  [WARN] Tapo bridge reported: {sdata.get('error')}")
 
+        if "glowmarkt_gas" in selected:
+            rc_gas, gas_out, _ = run_remote(ssh, f"curl -fsS --max-time 6 {local_api}/api/plugins/glowmarkt_gas/summary")
+            if rc_gas == 0:
+                gdata = json.loads(gas_out)
+                if gdata.get("configured"):
+                    log(
+                        f"  Gas plugin configured (rate={gdata.get('unit_rate_p')}p/kWh, "
+                        f"standing={gdata.get('standing_charge_p')}p/day)."
+                    )
+                else:
+                    log("  [WARN] Gas plugin installed but Bright credentials are not configured yet.")
+
         log(f"\n=== Deployment Complete! Open {pre.api_url} in your browser. ===")
         return 0
     finally:
@@ -798,6 +1002,7 @@ def deploy_to_windows(
     tapo_url: str = "http://127.0.0.1:8000",
     poll_interval_s: int = 5,
     plugins_dir_override: str = "",
+    gas_config: dict[str, Any] | None = None,
     log_cb: LogFn | None = None,
 ) -> int:
     """Verify GivEnergy on local Windows, install selected plugins, and restart service if present."""
@@ -841,6 +1046,13 @@ def deploy_to_windows(
                 encoding="utf-8",
             )
             log(f"  [Configured] {cfg_path}")
+        elif pid == "glowmarkt_gas" and gas_config:
+            cfg_path = dest_pdir / "config.json"
+            existing_raw = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else None
+            merged_gas, preserved = _merge_existing_gas_config(existing_raw, gas_config)
+            cfg_path.write_text(json.dumps(merged_gas, indent=2), encoding="utf-8")
+            note = " (preserved existing tariff)" if preserved else ""
+            log(f"  [Configured] {cfg_path}{note}")
 
     log("\n=== Step 3/3: Restarting Windows service (if installed) ===")
     if sys.platform == "win32":
@@ -870,6 +1082,11 @@ def main() -> int:
     parser.add_argument("--poll-interval", type=int, default=5)
     parser.add_argument("--no-sidecar", action="store_true", help="Skip installing Tapo Plug Monitoring on Pi.")
     parser.add_argument("--no-tapo-config", action="store_true", help="Do not copy local tapo_config.json to Pi.")
+    parser.add_argument("--gas-user", default="", help="Bright (Glowmarkt) username/email for glowmarkt_gas.")
+    parser.add_argument("--gas-password", default="", help="Bright (Glowmarkt) password for glowmarkt_gas.")
+    parser.add_argument("--gas-rate", type=float, default=6.24, help="Gas unit rate in p/kWh.")
+    parser.add_argument("--gas-standing", type=float, default=31.65, help="Gas standing charge in p/day.")
+    parser.add_argument("--gas-interval", type=int, default=60, help="Gas sync interval in minutes.")
     parser.add_argument("--check-only", action="store_true", help="Only verify GivEnergy is installed.")
     args = parser.parse_args()
 
@@ -890,6 +1107,18 @@ def main() -> int:
     else:
         selected_ids = [p["id"] for p in available if p.get("enabled", True)]
 
+    gas_cfg = (
+        {
+            "username": args.gas_user,
+            "password": args.gas_password,
+            "unit_rate_p": args.gas_rate,
+            "standing_charge_p": args.gas_standing,
+            "sync_interval_min": args.gas_interval,
+        }
+        if args.gas_user and args.gas_password
+        else None
+    )
+
     if args.target == "windows":
         if args.check_only:
             res = check_givenergy_windows()
@@ -899,6 +1128,7 @@ def main() -> int:
             plugin_ids=selected_ids,
             tapo_url=args.tapo_url,
             poll_interval_s=args.poll_interval,
+            gas_config=gas_cfg,
         )
 
     host = args.host or input("Raspberry Pi IP / Hostname: ").strip()
@@ -919,6 +1149,7 @@ def main() -> int:
         poll_interval_s=args.poll_interval,
         install_tapo_monitor=(not args.no_sidecar) and ("tapo_plugs" in selected_ids),
         copy_tapo_config=not args.no_tapo_config,
+        gas_config=gas_cfg,
     )
 
 

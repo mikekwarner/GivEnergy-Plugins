@@ -31,7 +31,9 @@ if exist "..\Tapo Plug Monitoring\app" (
 )
 
 set "ICON_ARG="
-if exist "..\GivEnergy Local Control\givenergy_web\static\icon.ico" (
+if exist "installer_icon.ico" (
+  set ICON_ARG=--icon "installer_icon.ico" --add-data "installer_icon.ico;."
+) else if exist "..\GivEnergy Local Control\givenergy_web\static\icon.ico" (
   set ICON_ARG=--icon "..\GivEnergy Local Control\givenergy_web\static\icon.ico"
 )
 

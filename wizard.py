@@ -9,11 +9,13 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -33,6 +35,8 @@ from PySide6.QtWidgets import (
 )
 
 import deploy_plugin
+
+__version__ = "1.1.0"
 
 WIZARD_STYLESHEET = """
 QWizard, QWizardPage, QWidget {
@@ -159,6 +163,19 @@ class TapoCheckWorker(QThread):
         self.finished_result.emit(res)
 
 
+class GlowmarktCheckWorker(QThread):
+    finished_result = Signal(object)
+
+    def __init__(self, username: str, password: str) -> None:
+        super().__init__()
+        self.username = username
+        self.password = password
+
+    def run(self) -> None:
+        res = deploy_plugin.verify_glowmarkt_credentials(self.username, self.password)
+        self.finished_result.emit(res)
+
+
 class DeployWorker(QThread):
     log_line = Signal(str)
     finished_code = Signal(int)
@@ -175,6 +192,7 @@ class DeployWorker(QThread):
                     plugin_ids=p["plugin_ids"],
                     tapo_url=p["tapo_url"],
                     poll_interval_s=p["poll_interval_s"],
+                    gas_config=p.get("gas_config"),
                     log_cb=self.log_line.emit,
                 )
             else:
@@ -193,6 +211,7 @@ class DeployWorker(QThread):
                     discovered_devices=p["discovered_devices"],
                     tapo_bind_host=p["tapo_bind_host"],
                     tapo_port=p["tapo_port"],
+                    gas_config=p.get("gas_config"),
                     log_cb=self.log_line.emit,
                 )
         except Exception as exc:
@@ -278,6 +297,8 @@ def _load_config_file(path: Path) -> dict[str, Any]:
             data["pi_pass"] = _dpapi_unprotect(str(data["pi_pass_dpapi"]))
         if data.get("tapo_pass_dpapi"):
             data["tapo_pass"] = _dpapi_unprotect(str(data["tapo_pass_dpapi"]))
+        if data.get("gas_pass_dpapi"):
+            data["gas_pass"] = _dpapi_unprotect(str(data["gas_pass_dpapi"]))
         hosts = data.get("hosts")
         if isinstance(hosts, dict):
             for h_cfg in hosts.values():
@@ -329,11 +350,18 @@ def _save_wizard_config(
     tapo_user: str | None = None,
     tapo_pass: str | None = None,
     remember_tapo: bool | None = None,
+    gas_user: str | None = None,
+    gas_pass: str | None = None,
+    gas_rate: float | None = None,
+    gas_sc: float | None = None,
+    gas_sync_min: int | None = None,
+    remember_gas: bool | None = None,
 ) -> None:
     p = _wizard_config_path()
     existing = _load_config_file(p)
     existing.pop("pi_pass", None)
     existing.pop("tapo_pass", None)
+    existing.pop("gas_pass", None)
     hosts_map = existing.get("hosts")
     if not isinstance(hosts_map, dict):
         hosts_map = {}
@@ -374,6 +402,22 @@ def _save_wizard_config(
             if enc_t:
                 existing["tapo_pass_dpapi"] = enc_t
 
+    if remember_gas is not None:
+        if not remember_gas:
+            for k in ("gas_user", "gas_pass_dpapi"):
+                existing.pop(k, None)
+        elif gas_user and gas_pass:
+            existing["gas_user"] = gas_user.strip()
+            enc_g = _dpapi_protect(gas_pass)
+            if enc_g:
+                existing["gas_pass_dpapi"] = enc_g
+    if gas_rate is not None:
+        existing["gas_rate"] = float(gas_rate)
+    if gas_sc is not None:
+        existing["gas_sc"] = float(gas_sc)
+    if gas_sync_min is not None:
+        existing["gas_sync_min"] = int(gas_sync_min)
+
     try:
         if not existing:
             if p.exists():
@@ -383,6 +427,13 @@ def _save_wizard_config(
         p.write_text(json.dumps(existing, indent=2), encoding="utf-8")
     except Exception:
         pass
+
+
+PAGE_TARGET = 0
+PAGE_PLUGINS = 1
+PAGE_TAPO = 2
+PAGE_GAS = 3
+PAGE_DEPLOY = 4
 
 
 class TargetCheckPage(QWizardPage):
@@ -519,20 +570,23 @@ class TargetCheckPage(QWizardPage):
     def isComplete(self) -> bool:
         return bool(self._preflight and self._preflight.ok)
 
+    def nextId(self) -> int:
+        return PAGE_PLUGINS
+
     def preflight(self) -> deploy_plugin.PreflightResult | None:
         return self._preflight
 
 
-class ConfigPage(QWizardPage):
+class PluginSelectPage(QWizardPage):
     def __init__(self) -> None:
         super().__init__()
-        self.setTitle("Plugin & Additions Configuration")
-        self.setSubTitle("Choose plugins to install and configure Tapo Plug Monitoring integration.")
+        self.setTitle("Select Plugins to Install")
+        self.setSubTitle(
+            "Choose which plugins to install or update. Unchecked plugins are left untouched "
+            "(unchecking does not uninstall existing plugins)."
+        )
 
         layout = QVBoxLayout(self)
-
-        plugins_box = QGroupBox("1. Select Plugins to Install")
-        plugins_outer = QVBoxLayout(plugins_box)
 
         sel_bar = QHBoxLayout()
         select_all_btn = QPushButton("Select All")
@@ -543,16 +597,14 @@ class ConfigPage(QWizardPage):
         sel_bar.addWidget(select_none_btn)
         sel_bar.addStretch(1)
         sel_bar.addWidget(self.sel_count_label)
-        plugins_outer.addLayout(sel_bar)
+        layout.addLayout(sel_bar)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setMinimumHeight(90)
-        scroll.setMaximumHeight(160)
         scroll.setStyleSheet("QScrollArea { border: 1px solid #1F2A40; border-radius: 6px; background: #090D16; }")
         scroll_inner = QWidget()
         plugins_layout = QVBoxLayout(scroll_inner)
-        plugins_layout.setContentsMargins(8, 8, 8, 8)
+        plugins_layout.setContentsMargins(10, 10, 10, 10)
 
         self.plugin_checks: dict[str, QCheckBox] = {}
         for p in deploy_plugin.discover_local_plugins():
@@ -568,17 +620,59 @@ class ConfigPage(QWizardPage):
             if p["description"]:
                 desc = QLabel(p["description"])
                 desc.setWordWrap(True)
-                desc.setStyleSheet("color: #94A3B8; font-size: 12px; margin-left: 22px; margin-bottom: 4px;")
+                desc.setStyleSheet("color: #94A3B8; font-size: 12px; margin-left: 22px; margin-bottom: 8px;")
                 plugins_layout.addWidget(desc)
         plugins_layout.addStretch(1)
         scroll.setWidget(scroll_inner)
-        plugins_outer.addWidget(scroll)
-        layout.addWidget(plugins_box)
+        layout.addWidget(scroll, 1)
 
         select_all_btn.clicked.connect(lambda: self._set_all_plugins(True))
         select_none_btn.clicked.connect(lambda: self._set_all_plugins(False))
+        self._on_selection_changed()
 
-        self.cfg_box = QGroupBox("2. Tapo Plugs Setup")
+    def _set_all_plugins(self, checked: bool) -> None:
+        for cb in self.plugin_checks.values():
+            cb.setChecked(checked)
+
+    def selected_ids(self) -> list[str]:
+        return [pid for pid, cb in self.plugin_checks.items() if cb.isChecked()]
+
+    def is_selected(self, plugin_id: str) -> bool:
+        cb = self.plugin_checks.get(plugin_id)
+        return bool(cb and cb.isChecked())
+
+    def _on_selection_changed(self) -> None:
+        selected_count = len(self.selected_ids())
+        total_count = len(self.plugin_checks)
+        if selected_count == 0:
+            self.sel_count_label.setStyleSheet("color: #EF4444; font-weight: 600;")
+            self.sel_count_label.setText("Select at least 1 plugin")
+        else:
+            self.sel_count_label.setStyleSheet("color: #94A3B8;")
+            self.sel_count_label.setText(f"{selected_count}/{total_count} selected")
+        self.completeChanged.emit()
+
+    def isComplete(self) -> bool:
+        return len(self.selected_ids()) > 0
+
+    def nextId(self) -> int:
+        if self.is_selected("tapo_plugs"):
+            return PAGE_TAPO
+        if self.is_selected("glowmarkt_gas"):
+            return PAGE_GAS
+        return PAGE_DEPLOY
+
+
+class TapoConfigPage(QWizardPage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setTitle("Tapo Smart Plugs Setup")
+        self.setSubTitle("Configure Tapo Plug Monitoring sidecar and refresh interval.")
+
+        layout = QVBoxLayout(self)
+        saved_wiz = _load_wizard_config()
+
+        self.cfg_box = QGroupBox("Tapo Plug Monitoring")
         cfg_layout = QVBoxLayout(self.cfg_box)
 
         self.rb_install_sidecar = QRadioButton(
@@ -676,8 +770,7 @@ class ConfigPage(QWizardPage):
 
         layout.addWidget(self.cfg_box)
         layout.addStretch(1)
-
-        self.rb_install_sidecar.toggled.connect(self._on_selection_changed)
+        self.rb_install_sidecar.toggled.connect(self._on_mode_changed)
 
     def _load_local_tapo_config(self) -> dict[str, Any] | None:
         candidates = [
@@ -751,51 +844,194 @@ class ConfigPage(QWizardPage):
         self.tapo_status_label.setText(res.message)
         self.completeChanged.emit()
 
-    def _set_all_plugins(self, checked: bool) -> None:
-        for cb in self.plugin_checks.values():
-            cb.setChecked(checked)
-
     def _is_pi_target(self) -> bool:
-        target_page = self.wizard().page(0)
+        target_page = self.wizard().page(PAGE_TARGET)
         return isinstance(target_page, TargetCheckPage) and target_page.rb_pi.isChecked()
 
-    def _on_selection_changed(self) -> None:
-        selected_count = sum(1 for cb in self.plugin_checks.values() if cb.isChecked())
-        total_count = len(self.plugin_checks)
-        if selected_count == 0:
-            self.sel_count_label.setStyleSheet("color: #EF4444; font-weight: 600;")
-            self.sel_count_label.setText("Select at least 1 plugin")
-        else:
-            self.sel_count_label.setStyleSheet("color: #94A3B8;")
-            self.sel_count_label.setText(f"{selected_count}/{total_count} selected")
-
-        tapo_cb = self.plugin_checks.get("tapo_plugs")
-        tapo_selected = bool(tapo_cb and tapo_cb.isChecked())
-        self.cfg_box.setEnabled(tapo_selected)
-
+    def _on_mode_changed(self) -> None:
         is_pi = self._is_pi_target()
-        self.rb_install_sidecar.setEnabled(is_pi and tapo_selected)
+        self.rb_install_sidecar.setEnabled(is_pi)
         if not is_pi and self.rb_install_sidecar.isChecked():
             self.rb_existing_sidecar.setChecked(True)
 
-        install_on_pi = is_pi and tapo_selected and self.rb_install_sidecar.isChecked()
+        install_on_pi = is_pi and self.rb_install_sidecar.isChecked()
         self.sidecar_opts.setVisible(install_on_pi)
-        self.url_row_widget.setVisible(tapo_selected and not install_on_pi)
-
+        self.url_row_widget.setVisible(not install_on_pi)
         self.completeChanged.emit()
 
     def isComplete(self) -> bool:
-        if not any(cb.isChecked() for cb in self.plugin_checks.values()):
-            return False
-        tapo_cb = self.plugin_checks.get("tapo_plugs")
-        tapo_selected = bool(tapo_cb and tapo_cb.isChecked())
-        install_on_pi = self._is_pi_target() and tapo_selected and self.rb_install_sidecar.isChecked()
+        install_on_pi = self._is_pi_target() and self.rb_install_sidecar.isChecked()
         if install_on_pi:
             return bool((self._tapo_check and self._tapo_check.ok) or self._has_matching_cached_tapo())
         return True
 
     def initializePage(self) -> None:
-        self._on_selection_changed()
+        self._on_mode_changed()
+
+    def nextId(self) -> int:
+        plugins_page = self.wizard().page(PAGE_PLUGINS)
+        if isinstance(plugins_page, PluginSelectPage) and plugins_page.is_selected("glowmarkt_gas"):
+            return PAGE_GAS
+        return PAGE_DEPLOY
+
+
+class GasConfigPage(QWizardPage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setTitle("Gas Monitor (Glowmarkt / Bright) Setup")
+        self.setSubTitle("Enter your Bright app credentials and Gas tariff rates.")
+
+        layout = QVBoxLayout(self)
+        saved_wiz = _load_wizard_config()
+
+        self.gas_box = QGroupBox("Glowmarkt (Bright) Account & Gas Tariff")
+        gas_layout = QVBoxLayout(self.gas_box)
+        self._gas_check: deploy_plugin.GlowmarktCheckResult | None = None
+        self._gas_worker: GlowmarktCheckWorker | None = None
+
+        gas_form = QFormLayout()
+        self.gas_user_edit = QLineEdit()
+        self.gas_user_edit.setPlaceholderText("bright_email@example.com")
+        self.gas_pass_edit = QLineEdit()
+        self.gas_pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.gas_pass_edit.setPlaceholderText("Bright app password")
+
+        self._cached_gas_creds: tuple[str, str] | None = (
+            (str(saved_wiz["gas_user"]), str(saved_wiz["gas_pass"]))
+            if saved_wiz.get("gas_user") and saved_wiz.get("gas_pass")
+            else None
+        )
+        if self._cached_gas_creds:
+            self.gas_user_edit.setText(self._cached_gas_creds[0])
+            self.gas_pass_edit.setText(self._cached_gas_creds[1])
+
+        self.remember_gas_cb = QCheckBox("Remember Bright credentials securely on this PC (Windows DPAPI encrypted)")
+        self.remember_gas_cb.setChecked(True)
+
+        self.gas_rate_spin = QDoubleSpinBox()
+        self.gas_rate_spin.setRange(0.0, 500.0)
+        self.gas_rate_spin.setDecimals(4)
+        self.gas_rate_spin.setSingleStep(0.01)
+        self.gas_rate_spin.setSuffix(" p/kWh")
+        self.gas_rate_spin.setToolTip("Enter in pence/kWh (e.g. £0.0888/kWh = 8.88 p/kWh)")
+        self.gas_rate_spin.setValue(float(saved_wiz.get("gas_rate", 6.24)))
+
+        self.gas_sc_spin = QDoubleSpinBox()
+        self.gas_sc_spin.setRange(0.0, 500.0)
+        self.gas_sc_spin.setDecimals(4)
+        self.gas_sc_spin.setSingleStep(0.01)
+        self.gas_sc_spin.setSuffix(" p/day")
+        self.gas_sc_spin.setToolTip("Enter in pence/day (e.g. £0.1510/day = 15.10 p/day)")
+        self.gas_sc_spin.setValue(float(saved_wiz.get("gas_sc", 31.65)))
+
+        self.gas_int_spin = QSpinBox()
+        self.gas_int_spin.setRange(15, 1440)
+        self.gas_int_spin.setSuffix(" min")
+        self.gas_int_spin.setValue(int(saved_wiz.get("gas_sync_min", 60)))
+
+        gas_form.addRow("Bright Email / Username:", self.gas_user_edit)
+        gas_form.addRow("Bright Password:", self.gas_pass_edit)
+        gas_form.addRow("", self.remember_gas_cb)
+
+        tariff_row = QHBoxLayout()
+        tariff_row.addWidget(QLabel("Unit Rate:"))
+        tariff_row.addWidget(self.gas_rate_spin)
+        tariff_row.addSpacing(10)
+        tariff_row.addWidget(QLabel("Standing:"))
+        tariff_row.addWidget(self.gas_sc_spin)
+        tariff_row.addSpacing(10)
+        tariff_row.addWidget(QLabel("Sync:"))
+        tariff_row.addWidget(self.gas_int_spin)
+        tariff_row.addStretch(1)
+        gas_form.addRow("Gas Tariff & Sync:", tariff_row)
+        gas_layout.addLayout(gas_form)
+
+        gas_verify_row = QHBoxLayout()
+        self.verify_gas_btn = QPushButton("Verify Bright Credentials")
+        self.verify_gas_btn.setObjectName("primaryBtn")
+        gas_verify_row.addWidget(self.verify_gas_btn)
+        gas_verify_row.addStretch(1)
+        gas_layout.addLayout(gas_verify_row)
+
+        self.gas_status_label = QLabel(
+            "Using cached Bright credentials (click 'Verify Bright Credentials' to re-check)."
+            if self._cached_gas_creds
+            else "Enter your Bright app credentials and click 'Verify Bright Credentials', then enter your Gas tariff above."
+        )
+        self.gas_status_label.setWordWrap(True)
+        self.gas_status_label.setStyleSheet(
+            "color: #10B981; font-size: 12px;" if self._cached_gas_creds else "color: #94A3B8; font-size: 12px;"
+        )
+        gas_layout.addWidget(self.gas_status_label)
+
+        self.gas_user_edit.textChanged.connect(self._invalidate_gas)
+        self.gas_pass_edit.textChanged.connect(self._invalidate_gas)
+        self.verify_gas_btn.clicked.connect(self._run_gas_check)
+
+        layout.addWidget(self.gas_box)
+        layout.addStretch(1)
+
+    def _has_matching_cached_gas(self) -> bool:
+        if not self._cached_gas_creds:
+            return False
+        return (
+            self.gas_user_edit.text().strip() == self._cached_gas_creds[0]
+            and self.gas_pass_edit.text() == self._cached_gas_creds[1]
+        )
+
+    def _invalidate_gas(self) -> None:
+        self._gas_check = None
+        if self._has_matching_cached_gas():
+            self.gas_status_label.setStyleSheet("color: #10B981; font-size: 12px;")
+            self.gas_status_label.setText(
+                "Using cached Bright credentials (click 'Verify Bright Credentials' to re-check)."
+            )
+        else:
+            self.gas_status_label.setStyleSheet("color: #94A3B8; font-size: 12px;")
+            self.gas_status_label.setText(
+                "Enter your Bright app credentials and click 'Verify Bright Credentials', then enter your Gas tariff above."
+            )
+        self.completeChanged.emit()
+
+    def _run_gas_check(self) -> None:
+        user = self.gas_user_edit.text().strip()
+        pw = self.gas_pass_edit.text()
+        if not user or not pw:
+            self.gas_status_label.setStyleSheet("color: #F59E0B; font-size: 12px;")
+            self.gas_status_label.setText("Enter both Bright Email / Username and Password first.")
+            return
+
+        self.verify_gas_btn.setEnabled(False)
+        self.gas_status_label.setStyleSheet("color: #93C5FD; font-size: 12px;")
+        self.gas_status_label.setText("Checking Bright credentials & discovering gas meter...")
+
+        self._gas_worker = GlowmarktCheckWorker(user, pw)
+        self._gas_worker.finished_result.connect(self._on_gas_check_done)
+        self._gas_worker.start()
+
+    def _on_gas_check_done(self, res: deploy_plugin.GlowmarktCheckResult) -> None:
+        self.verify_gas_btn.setEnabled(True)
+        self._gas_check = res
+        if res.ok:
+            _save_wizard_config(
+                gas_user=self.gas_user_edit.text().strip(),
+                gas_pass=self.gas_pass_edit.text(),
+                gas_rate=self.gas_rate_spin.value(),
+                gas_sc=self.gas_sc_spin.value(),
+                gas_sync_min=self.gas_int_spin.value(),
+                remember_gas=self.remember_gas_cb.isChecked(),
+            )
+            self.gas_status_label.setStyleSheet("color: #10B981; font-weight: 600; font-size: 12px;")
+        else:
+            self.gas_status_label.setStyleSheet("color: #EF4444; font-weight: 600; font-size: 12px;")
+        self.gas_status_label.setText(res.message)
+        self.completeChanged.emit()
+
+    def isComplete(self) -> bool:
+        return bool((self._gas_check and self._gas_check.ok) or self._has_matching_cached_gas())
+
+    def nextId(self) -> int:
+        return PAGE_DEPLOY
 
 
 class DeployPage(QWizardPage):
@@ -831,22 +1067,46 @@ class DeployPage(QWizardPage):
         self.log_view.clear()
         self.progress.setRange(0, 0)
 
-        p0 = self.wizard().page(0)
-        p1 = self.wizard().page(1)
+        p0 = self.wizard().page(PAGE_TARGET)
+        p_sel = self.wizard().page(PAGE_PLUGINS)
+        p_tapo = self.wizard().page(PAGE_TAPO)
+        p_gas = self.wizard().page(PAGE_GAS)
         assert isinstance(p0, TargetCheckPage)
-        assert isinstance(p1, ConfigPage)
+        assert isinstance(p_sel, PluginSelectPage)
+        assert isinstance(p_tapo, TapoConfigPage)
+        assert isinstance(p_gas, GasConfigPage)
 
         pre = p0.preflight()
         self._api_url = pre.api_url if pre else "http://127.0.0.1"
-        selected_ids = [pid for pid, cb in p1.plugin_checks.items() if cb.isChecked()]
+        selected_ids = p_sel.selected_ids()
 
         install_sidecar = (
             p0.rb_pi.isChecked()
             and ("tapo_plugs" in selected_ids)
-            and p1.rb_install_sidecar.isChecked()
+            and p_tapo.rb_install_sidecar.isChecked()
         )
-        tapo_url = None if install_sidecar else p1.tapo_url_edit.text().strip()
-        discovered = p1._tapo_check.discovered_devices if p1._tapo_check else []
+        tapo_url = None if install_sidecar else p_tapo.tapo_url_edit.text().strip()
+        discovered = p_tapo._tapo_check.discovered_devices if p_tapo._tapo_check else []
+
+        gas_config: dict[str, Any] | None = None
+        if "glowmarkt_gas" in selected_ids:
+            gas_config = {
+                "username": p_gas.gas_user_edit.text().strip(),
+                "password": p_gas.gas_pass_edit.text(),
+                "unit_rate_p": p_gas.gas_rate_spin.value(),
+                "standing_charge_p": p_gas.gas_sc_spin.value(),
+                "sync_interval_min": p_gas.gas_int_spin.value(),
+                "resource_id": p_gas._gas_check.resource_id if p_gas._gas_check else "",
+                "cost_resource_id": p_gas._gas_check.cost_resource_id if p_gas._gas_check else "",
+            }
+            _save_wizard_config(
+                gas_user=gas_config["username"],
+                gas_pass=gas_config["password"],
+                gas_rate=gas_config["unit_rate_p"],
+                gas_sc=gas_config["standing_charge_p"],
+                gas_sync_min=gas_config["sync_interval_min"],
+                remember_gas=p_gas.remember_gas_cb.isChecked(),
+            )
 
         params = {
             "target": "pi" if p0.rb_pi.isChecked() else "windows",
@@ -855,15 +1115,16 @@ class DeployPage(QWizardPage):
             "password": p0.pass_edit.text(),
             "plugin_ids": selected_ids,
             "tapo_url": tapo_url,
-            "poll_interval_s": p1.poll_spin.value(),
+            "poll_interval_s": p_tapo.poll_spin.value(),
             "install_sidecar": install_sidecar,
             "sidecar_dir": str(deploy_plugin.DEFAULT_TAPO_MONITOR_DIR),
             "copy_tapo_config": False,
-            "tapo_username": p1.tapo_user_edit.text().strip(),
-            "tapo_password": p1.tapo_pass_edit.text(),
+            "tapo_username": p_tapo.tapo_user_edit.text().strip(),
+            "tapo_password": p_tapo.tapo_pass_edit.text(),
             "discovered_devices": discovered,
             "tapo_bind_host": "0.0.0.0",
             "tapo_port": None,
+            "gas_config": gas_config,
         }
 
         self._worker = DeployWorker(params)
@@ -888,6 +1149,9 @@ class DeployPage(QWizardPage):
     def isComplete(self) -> bool:
         return self._done
 
+    def nextId(self) -> int:
+        return -1
+
 
 def main() -> int:
     app = QApplication(sys.argv)
@@ -896,11 +1160,33 @@ def main() -> int:
     wiz = QWizard()
     wiz.setWizardStyle(QWizard.WizardStyle.ClassicStyle)
     wiz.setOption(QWizard.WizardOption.NoBackButtonOnStartPage, True)
-    wiz.setWindowTitle("GivEnergy Plugins — Deployment Wizard")
-    wiz.resize(760, 560)
-    wiz.addPage(TargetCheckPage())
-    wiz.addPage(ConfigPage())
-    wiz.addPage(DeployPage())
+    for btn in wiz.findChildren(QAbstractButton):
+        if not isinstance(btn, QPushButton):
+            btn.hide()
+            btn.setFixedSize(0, 0)
+    wiz.setWindowTitle(f"GivEnergy Plugins — Deployment Wizard v{__version__}")
+    icon_path = deploy_plugin.LOCAL_ROOT / "installer_icon.ico"
+    if icon_path.is_file():
+        wiz.setWindowIcon(QIcon(str(icon_path)))
+    wiz.setPage(PAGE_TARGET, TargetCheckPage())
+    wiz.setPage(PAGE_PLUGINS, PluginSelectPage())
+    wiz.setPage(PAGE_TAPO, TapoConfigPage())
+    wiz.setPage(PAGE_GAS, GasConfigPage())
+    wiz.setPage(PAGE_DEPLOY, DeployPage())
+
+    # Compute a uniform initial/minimum window size from ALL pages (irrespective of selection)
+    # so QWizard never resizes dynamically when stepping into wider plugin pages.
+    max_w = 780
+    max_h = 560
+    for pid in wiz.pageIds():
+        pg = wiz.page(pid)
+        if pg is not None:
+            pg.ensurePolished()
+            hint = pg.sizeHint().expandedTo(pg.minimumSizeHint())
+            max_w = max(max_w, hint.width() + 64)
+            max_h = max(max_h, hint.height() + 160)
+    wiz.setMinimumSize(max_w, max_h)
+    wiz.resize(max_w, max_h)
     wiz.show()
     return app.exec()
 
