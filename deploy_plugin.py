@@ -12,6 +12,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -60,7 +61,7 @@ Type=simple
 User={user}
 Group={user}
 WorkingDirectory={tapo_root}
-ExecStart={tapo_root}/.venv/bin/uvicorn app.main:app --host {bind_host} --port {port} --no-access-log
+{env_block}ExecStart={tapo_root}/.venv/bin/uvicorn app.main:app --host {bind_host} --port {port} --no-access-log
 Restart=always
 RestartSec=5
 TimeoutStopSec=15
@@ -411,11 +412,25 @@ def collect_tapo_monitor_files(tapo_dir: Path) -> list[tuple[Path, str]]:
     return items
 
 
-def build_tapo_systemd_unit(user: str, tapo_root: str = DEFAULT_PI_TAPO_ROOT, bind_host: str = "0.0.0.0", port: int = 8000) -> str:
+def build_tapo_systemd_unit(
+    user: str,
+    tapo_root: str = DEFAULT_PI_TAPO_ROOT,
+    bind_host: str = "0.0.0.0",
+    port: int = 8000,
+    data_dir: str = "",
+) -> str:
     """Render the systemd unit file for Tapo Plug Monitoring."""
+    env_block = ""
+    if data_dir.strip():
+        dd = data_dir.strip().rstrip("/")
+        env_block = (
+            f'Environment="TAPO_CONFIG_PATH={dd}/tapo_config.json"\n'
+            f'Environment="TAPO_HISTORY_DB_PATH={dd}/tapo_history.db"\n'
+        )
     return TAPO_SYSTEMD_UNIT_TEMPLATE.format(
         user=user,
         tapo_root=tapo_root.rstrip("/"),
+        env_block=env_block,
         bind_host=bind_host,
         port=int(port),
     )
@@ -460,6 +475,15 @@ def sftp_mkdir_p(sftp: Any, remote_dir: str) -> None:
             sftp.stat(cur)
         except FileNotFoundError:
             sftp.mkdir(cur)
+
+
+def _parse_pi_working_directory(unit_text: str) -> str | None:
+    """Extract WorkingDirectory= from a systemd unit file, if present."""
+    m_wd = re.search(r"^\s*WorkingDirectory\s*=\s*(.+)$", unit_text, re.MULTILINE)
+    if not m_wd:
+        return None
+    wd = m_wd.group(1).strip().strip('"').strip("'").rstrip("/")
+    return wd or None
 
 
 def _parse_pi_service_details(unit_text: str, remote_root: str) -> tuple[str, int]:
@@ -523,16 +547,29 @@ def check_givenergy_pi(
         )
 
     try:
-        rc, _, _ = run_remote(ssh, f"test -d '{remote_root}/givenergy_web'")
+        effective_root = remote_root.rstrip("/") or DEFAULT_PI_GIVENERGY_ROOT
+        unit_text: str | None = None
+        rc, _, _ = run_remote(ssh, f"test -d '{effective_root}/givenergy_web'")
+        if rc != 0:
+            _, unit_text, _ = run_remote(
+                ssh, f"cat /etc/systemd/system/{GIVENERGY_SERVICE_NAME} 2>/dev/null || true"
+            )
+            detected_root = _parse_pi_working_directory(unit_text)
+            if detected_root and detected_root != effective_root:
+                rc_det, _, _ = run_remote(ssh, f"test -d '{detected_root}/givenergy_web'")
+                if rc_det == 0:
+                    effective_root = detected_root
+                    rc = 0
+
         if rc != 0:
             return PreflightResult(
                 ok=False,
                 target=f"pi:{user}@{host}",
                 givenergy_installed=False,
-                message=f"GivEnergy Local Control was not found at {remote_root}/givenergy_web.",
+                message=f"GivEnergy Local Control was not found at {effective_root}/givenergy_web.",
             )
 
-        rc_plug, _, _ = run_remote(ssh, f"test -f '{remote_root}/givenergy_web/plugins.py'")
+        rc_plug, _, _ = run_remote(ssh, f"test -f '{effective_root}/givenergy_web/plugins.py'")
         if rc_plug != 0:
             return PreflightResult(
                 ok=False,
@@ -540,15 +577,16 @@ def check_givenergy_pi(
                 givenergy_installed=True,
                 plugin_support=False,
                 message=(
-                    f"GivEnergy is installed at {remote_root}, but plugins.py is missing. "
+                    f"GivEnergy is installed at {effective_root}, but plugins.py is missing. "
                     "Upgrade GivEnergy Local Control to v3.0.0+ first."
                 ),
             )
 
-        _, unit_text, _ = run_remote(
-            ssh, f"cat /etc/systemd/system/{GIVENERGY_SERVICE_NAME} 2>/dev/null || true"
-        )
-        plugins_dir, port = _parse_pi_service_details(unit_text, remote_root)
+        if unit_text is None:
+            _, unit_text, _ = run_remote(
+                ssh, f"cat /etc/systemd/system/{GIVENERGY_SERVICE_NAME} 2>/dev/null || true"
+            )
+        plugins_dir, port = _parse_pi_service_details(unit_text, effective_root)
         _, active_out, _ = run_remote(ssh, f"systemctl is-active {GIVENERGY_SERVICE_NAME} || true")
         service_active = active_out.strip() == "active"
 
@@ -777,6 +815,9 @@ def deploy_to_pi(
     ssh.connect(host, username=user, password=password, timeout=10.0)
 
     try:
+        plugins_dir = pre.plugins_dir.rstrip("/")
+        tapo_data_dir = posixpath.join(plugins_dir, "tapo_plugs")
+
         # Step 2: Optional Tapo Plug Monitoring sidecar installation
         if install_tapo_monitor:
             log(f"\n=== Step 2/4: Installing Tapo Plug Monitoring sidecar -> {remote_tapo_root} ===")
@@ -791,13 +832,67 @@ def deploy_to_pi(
 
             rc, _, err = run_remote(
                 ssh,
-                f"mkdir -p '{remote_tapo_root}' && chown -R {user}:{user} '{remote_tapo_root}'",
+                f"systemctl stop {TAPO_SERVICE_NAME} 2>/dev/null || true; "
+                f"mkdir -p '{remote_tapo_root}' '{tapo_data_dir}' && "
+                f"chown -R {user}:{user} '{remote_tapo_root}' '{tapo_data_dir}'",
                 sudo=True,
                 password=password,
             )
             if rc != 0:
                 log(f"  [ERROR] Failed to prepare {remote_tapo_root}: {err}")
                 return 1
+
+            # Migrate legacy tapo_history.db / tapo_config.json into data/plugins/tapo_plugs/
+            migrate_py = (
+                "import json, os, shutil, sqlite3\n"
+                f"old_root = {remote_tapo_root!r}\n"
+                f"new_dir = {tapo_data_dir!r}\n"
+                "def _db_rows(p):\n"
+                "    if not os.path.isfile(p): return -1\n"
+                "    try:\n"
+                "        c = sqlite3.connect(p)\n"
+                "        r = c.execute('SELECT COUNT(*) FROM tapo_telemetry_1m').fetchone()[0]\n"
+                "        c.close()\n"
+                "        return int(r)\n"
+                "    except Exception:\n"
+                "        return 0\n"
+                "def _cfg_info(p):\n"
+                "    if not os.path.isfile(p): return ('', 0)\n"
+                "    try:\n"
+                "        d = json.loads(open(p, encoding='utf-8').read())\n"
+                "        devs = d.get('devices') or []\n"
+                "        return (str(d.get('username') or '').strip(), len(devs) if isinstance(devs, list) else 0)\n"
+                "    except Exception:\n"
+                "        return ('', 0)\n"
+                "old_db = os.path.join(old_root, 'tapo_history.db')\n"
+                "new_db = os.path.join(new_dir, 'tapo_history.db')\n"
+                "old_rows = _db_rows(old_db)\n"
+                "new_rows = _db_rows(new_db)\n"
+                "if os.path.isfile(old_db) and (not os.path.exists(new_db) or old_rows > new_rows):\n"
+                "    c = sqlite3.connect(old_db)\n"
+                "    c.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n"
+                "    c.close()\n"
+                "    for suf in ('-wal', '-shm'):\n"
+                "        if os.path.exists(new_db + suf): os.remove(new_db + suf)\n"
+                "    shutil.move(old_db, new_db)\n"
+                "    for suf in ('-wal', '-shm'):\n"
+                "        if os.path.exists(old_db + suf): os.remove(old_db + suf)\n"
+                "    print(f'MIGRATED_DB:{old_rows}->{new_rows}')\n"
+                "old_cfg = os.path.join(old_root, 'tapo_config.json')\n"
+                "new_cfg = os.path.join(new_dir, 'tapo_config.json')\n"
+                "old_u, old_n = _cfg_info(old_cfg)\n"
+                "new_u, new_n = _cfg_info(new_cfg)\n"
+                "if os.path.isfile(old_cfg) and (not os.path.exists(new_cfg) or (old_n > 0 and new_n == 0) or (old_u and not new_u)):\n"
+                "    shutil.move(old_cfg, new_cfg)\n"
+                "    print(f'MIGRATED_CFG:{old_n}->{new_n}')\n"
+            )
+            mig_rc, mig_out, mig_err = run_remote(ssh, f"python3 -c {shlex.quote(migrate_py)}")
+            if mig_rc != 0:
+                log(f"  [WARN] Legacy Tapo data migration failed (rc={mig_rc}): {mig_err or mig_out}")
+            if "MIGRATED_DB" in mig_out:
+                log(f"  [Migrated] tapo_history.db -> {tapo_data_dir}/tapo_history.db")
+            if "MIGRATED_CFG" in mig_out:
+                log(f"  [Migrated] tapo_config.json -> {tapo_data_dir}/tapo_config.json")
 
             sftp = ssh.open_sftp()
             try:
@@ -820,9 +915,10 @@ def deploy_to_pi(
                     ),
                     None,
                 )
+                remote_tapo_cfg = posixpath.join(tapo_data_dir, "tapo_config.json")
                 if tapo_username.strip() and tapo_password:
                     _, existing_raw, _ = run_remote(
-                        ssh, f"cat '{remote_tapo_root}/tapo_config.json' 2>/dev/null || true"
+                        ssh, f"cat '{remote_tapo_cfg}' 2>/dev/null || true"
                     )
                     existing_cfg: dict[str, Any] = {}
                     if existing_raw:
@@ -840,21 +936,40 @@ def deploy_to_pi(
                         "discovery_target": existing_cfg.get("discovery_target", ""),
                         "devices": merged_devices,
                     }
-                    with sftp.file(posixpath.join(remote_tapo_root, "tapo_config.json"), "w") as f:
+                    with sftp.file(remote_tapo_cfg, "w") as f:
                         f.write(json.dumps(new_tapo_cfg, indent=2))
                     log(
-                        f"  [Configured] tapo_config.json for {tapo_username.strip()} "
+                        f"  [Configured] {remote_tapo_cfg} for {tapo_username.strip()} "
                         f"({len(merged_devices)} plug(s))."
                     )
                 elif copy_tapo_config and local_tapo_cfg is not None:
-                    sftp.put(str(local_tapo_cfg), posixpath.join(remote_tapo_root, "tapo_config.json"))
-                    log("  [Uploaded] tapo_config.json (saved plugs & credentials).")
+                    try:
+                        sftp.stat(remote_tapo_cfg)
+                        log(f"  [Preserved] Existing {remote_tapo_cfg} on Pi kept.")
+                    except FileNotFoundError:
+                        sftp.put(str(local_tapo_cfg), remote_tapo_cfg)
+                        log(f"  [Uploaded] tapo_config.json -> {remote_tapo_cfg}")
 
                 tmp_unit = "/tmp/tapo-plug-monitoring.service"
                 with sftp.file(tmp_unit, "w") as f:
-                    f.write(build_tapo_systemd_unit(user, remote_tapo_root, tapo_bind_host, effective_port))
+                    f.write(
+                        build_tapo_systemd_unit(
+                            user,
+                            remote_tapo_root,
+                            tapo_bind_host,
+                            effective_port,
+                            data_dir=tapo_data_dir,
+                        )
+                    )
             finally:
                 sftp.close()
+
+            run_remote(
+                ssh,
+                f"chown -R {user}:{user} '{tapo_data_dir}'",
+                sudo=True,
+                password=password,
+            )
 
             log("  Setting up Python virtual environment & installing dependencies on Pi (this may take a minute)...")
             rc, out, err = run_remote(

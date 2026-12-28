@@ -52,6 +52,22 @@ class TestDeployPlugin(unittest.TestCase):
         self.assertIn("WorkingDirectory=/opt/tapo-plug-monitoring", unit)
         self.assertIn("--host 0.0.0.0 --port 8000", unit)
 
+        unit_with_data = deploy_plugin.build_tapo_systemd_unit(
+            "pi",
+            "/opt/tapo-plug-monitoring",
+            "0.0.0.0",
+            8001,
+            data_dir="/home/mwarner/givenergy/data/plugins/tapo_plugs",
+        )
+        self.assertIn(
+            'Environment="TAPO_CONFIG_PATH=/home/mwarner/givenergy/data/plugins/tapo_plugs/tapo_config.json"',
+            unit_with_data,
+        )
+        self.assertIn(
+            'Environment="TAPO_HISTORY_DB_PATH=/home/mwarner/givenergy/data/plugins/tapo_plugs/tapo_history.db"',
+            unit_with_data,
+        )
+
     def test_parse_pi_service_details(self) -> None:
         unit = (
             'Environment="GIVENERGY_PLUGINS_DIR=/custom/plugins"\n'
@@ -98,6 +114,40 @@ class TestDeployPlugin(unittest.TestCase):
             self.assertEqual(res.plugins_dir, "/opt/givenergy-web/data/plugins")
             self.assertEqual(res.api_url, "http://192.168.0.98")
             self.assertEqual(res.recommended_tapo_port, 8001)
+
+    def test_check_givenergy_pi_custom_working_directory_and_port(self) -> None:
+        fake_ssh = MagicMock()
+        fake_pm = MagicMock()
+        fake_pm.SSHClient.return_value = fake_ssh
+
+        unit_text = (
+            "[Service]\n"
+            "WorkingDirectory=/home/mwarner/givenergy\n"
+            "ExecStart=/home/mwarner/givenergy/.venv/bin/uvicorn givenergy_web.server:app --port 8081\n"
+        )
+        responses = [
+            (1, "", ""),  # test -d /opt/givenergy-web/givenergy_web (not at default path)
+            (0, unit_text, ""),  # cat /etc/systemd/system/givenergy-web.service
+            (0, "", ""),  # test -d /home/mwarner/givenergy/givenergy_web
+            (0, "", ""),  # test -f /home/mwarner/givenergy/givenergy_web/plugins.py
+            (0, "active", ""),  # systemctl is-active givenergy-web.service
+            (0, json.dumps({"ok": True, "plugins_dir": "/home/mwarner/givenergy/data/plugins", "plugins": []}), ""),
+            (0, "", ""),  # cat tapo-plug-monitoring.service
+            (0, "8000", ""),  # free port probe
+        ]
+        with patch.object(deploy_plugin, "paramiko", fake_pm), patch.object(
+            deploy_plugin, "run_remote", side_effect=responses
+        ) as mock_run:
+            res = deploy_plugin.check_givenergy_pi("192.168.0.98", "pi", "pw")
+            self.assertTrue(res.ok)
+            self.assertTrue(res.givenergy_installed)
+            self.assertTrue(res.plugin_support)
+            self.assertTrue(res.service_active)
+            self.assertEqual(res.plugins_dir, "/home/mwarner/givenergy/data/plugins")
+            self.assertEqual(res.api_url, "http://192.168.0.98:8081")
+            self.assertEqual(res.recommended_tapo_port, 8000)
+            called_cmds = [call.args[1] for call in mock_run.call_args_list]
+            self.assertTrue(any("http://127.0.0.1:8081/api/plugins" in c for c in called_cmds))
 
     def test_verify_tapo_credentials_requires_fields(self) -> None:
         res = deploy_plugin.verify_tapo_credentials("", "secret")
