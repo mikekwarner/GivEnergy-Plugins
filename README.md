@@ -16,7 +16,7 @@ Then start GivEnergy Local Control as normal.
 
 Use the **Deployment Wizard** or CLI installer (`deploy_plugin.py`). It verifies that GivEnergy Local Control (`v3.0.0+`) is installed on the target device, installs the selected plugin(s), and (for Raspberry Pi) can also install & start the **Tapo Plug Monitoring** sidecar service (`tapo-plug-monitoring.service`).
 
-### Standalone `.exe` Installer (`v1.1.0`)
+### Standalone `.exe` Installer (`v1.2.0`)
 
 Double-click `dist\GivEnergy-Plugins-Installer.exe` (or rebuild it with `build_installer_exe.bat`, which automatically bundles all plugins in this repo plus the `Tapo Plug Monitoring` sidecar). The wizard walks through each selected plugin on its own configuration page and preserves existing Gas tariff settings when upgrading.
 
